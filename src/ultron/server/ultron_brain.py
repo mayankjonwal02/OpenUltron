@@ -381,14 +381,17 @@ def persona(text: str) -> str:
 
 
 def _local(messages: list[dict[str, Any]]) -> dict[str, Any]:
+    # reasoning_effort "none": qwen3.5 otherwise "thinks" through the whole
+    # token budget and returns empty content (same fix as OllamaEngine's think=False).
     r = httpx.post(
         f"{LOCAL_URL}/v1/chat/completions",
         json={
             "model": LOCAL_MODEL,
             "messages": [m for m in messages if m.get("role") != "tool"],
             "max_tokens": 700,
+            "reasoning_effort": "none",
         },
-        timeout=120,
+        timeout=45,
     )
     r.raise_for_status()
     return r.json()["choices"][0]["message"]
