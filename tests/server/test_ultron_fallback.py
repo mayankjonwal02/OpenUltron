@@ -1,4 +1,4 @@
-"""The brain must always answer: local fallback that really replies, and never silence."""
+"""The brain must always answer: a local fallback that replies, never silence."""
 
 from __future__ import annotations
 
@@ -74,7 +74,8 @@ def test_empty_model_reply_is_spoken(brain, monkeypatch):
 
 
 def test_midstream_failure_is_not_spliced(brain, monkeypatch):
-    """Once text has streamed, a failure ends the reply; no second model, no silence line."""
+    """After text has streamed, a failure ends the reply: no second model,
+    no silence line."""
 
     def broken(_convo, tools=None):
         yield "Hel"
