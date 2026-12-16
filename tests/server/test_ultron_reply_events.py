@@ -18,7 +18,7 @@ def _script(rounds: int):
     """A fake model that calls one tool for `rounds` rounds, then answers."""
     state = {"n": 0}
 
-    def chat_stream(_convo):
+    def chat_stream(_convo, tools=None):
         state["n"] += 1
         if state["n"] <= rounds:
             call = {

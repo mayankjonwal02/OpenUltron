@@ -374,8 +374,50 @@ def _modules() -> tuple[Any, ...]:
     )
 
 
-def _tools() -> list[dict[str, Any]]:
-    return TOOLS + [t for m in _modules() for t in m.TOOLS]
+# Optional tool groups, sent only when the request is about them: every tool
+# definition counts against the free tier's tokens-per-minute limit (all 45 are
+# ~3K tokens a call). A group used earlier in the conversation stays available
+# for follow-ups like "click the second one".
+_ALWAYS_GROUPS = {"pc_control", "assistant_tools"}
+_GROUP_TRIGGERS = {
+    "browser_control": re.compile(
+        r"\b(browser|website|site|page|tab|url|link|youtube|google|log ?in|sign ?in)\b",
+        re.I,
+    ),
+    "desktop_control": re.compile(
+        r"\b(click|window|button|type (in|into)|menu|dialog|field)\b", re.I
+    ),
+    "bugbounty": re.compile(
+        r"\b(bug ?bounty|recon|scope|vuln\w*|pentest|subdomain)\b", re.I
+    ),
+    "sentinel_mode": re.compile(r"\bsentinel\b", re.I),
+}
+
+
+def _tools_for(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The tools for this request: core + always-on groups + triggered groups."""
+    asked = " ".join(
+        m["content"]
+        for m in [m for m in messages if m.get("role") == "user"][-3:]
+        if isinstance(m.get("content"), str)
+    )
+    used = {
+        (tc.get("function") or {}).get("name")
+        for m in messages
+        if m.get("role") == "assistant"
+        for tc in m.get("tool_calls") or []
+    }
+    tools = list(TOOLS)
+    for mod in _modules():
+        group = mod.__name__.rsplit(".", 1)[-1]
+        trigger = _GROUP_TRIGGERS.get(group)
+        if (
+            group in _ALWAYS_GROUPS
+            or (trigger is not None and trigger.search(asked))
+            or used & {t["function"]["name"] for t in mod.TOOLS}
+        ):
+            tools += mod.TOOLS
+    return tools
 
 
 def persona(text: str) -> str:
@@ -401,7 +443,9 @@ def _local(messages: list[dict[str, Any]]) -> dict[str, Any]:
     return r.json()["choices"][0]["message"]
 
 
-def _chat(messages: list[dict[str, Any]], tools: bool) -> dict[str, Any]:
+def _chat(
+    messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None
+) -> dict[str, Any]:
     """One non-streamed completion: cloud combo first, local model as backup."""
     body: dict[str, Any] = {
         "model": CLOUD_MODEL,
@@ -410,7 +454,7 @@ def _chat(messages: list[dict[str, Any]], tools: bool) -> dict[str, Any]:
         "reasoning_effort": "none",
     }
     if tools:
-        body["tools"] = _tools()
+        body["tools"] = tools
     try:
         r = httpx.post(f"{OMNIROUTE}/v1/chat/completions", json=body, timeout=60)
         r.raise_for_status()
@@ -422,17 +466,20 @@ def _chat(messages: list[dict[str, Any]], tools: bool) -> dict[str, Any]:
         return _local(messages)
 
 
-def _chat_stream(messages: list[dict[str, Any]]):  # -> Generator[str, None, dict]
+def _chat_stream(
+    messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
+):  # -> Generator[str, None, dict]
     """Streamed completion with tools: yields text deltas, returns the full
     message (content + tool_calls). Local model if the cloud fails first."""
-    body = {
+    body: dict[str, Any] = {
         "model": CLOUD_MODEL,
         "messages": messages,
         "max_tokens": 700,
         "reasoning_effort": "none",
         "stream": True,
-        "tools": _tools(),
     }
+    if tools:
+        body["tools"] = tools
     content, calls = "", {}
     try:
         with httpx.stream(
@@ -945,7 +992,7 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
     for _ in range(
         12
     ):  # bounded tool rounds (the model often does one click per round)
-        gen = _chat_stream(convo)
+        gen = _chat_stream(convo, _tools_for(convo))
         buf, live, muted = "", False, False
         while True:
             try:
@@ -1037,7 +1084,7 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
         if conv in _FINAL:
             yield (" " if shown else "") + _FINAL.pop(conv)
             return
-    msg = _chat(convo, tools=False)
+    msg = _chat(convo, tools=None)
     # Out of rounds: never show raw "<tool_call>" text to the user.
     text = re.sub(
         r"<tool_call>.*?(</tool_call>|$)", "", msg.get("content") or "", flags=re.S
