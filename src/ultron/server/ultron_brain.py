@@ -427,19 +427,42 @@ def persona(text: str) -> str:
     return OmniRouteEngine._persona(text)
 
 
-def _local(messages: list[dict[str, Any]]) -> dict[str, Any]:
-    # reasoning_effort "none": qwen3.5 otherwise "thinks" through the whole
-    # token budget and returns empty content (same fix as OllamaEngine's think=False).
-    r = httpx.post(
-        f"{LOCAL_URL}/v1/chat/completions",
-        json={
-            "model": LOCAL_MODEL,
-            "messages": [m for m in messages if m.get("role") != "tool"],
-            "max_tokens": 700,
-            "reasoning_effort": "none",
-        },
-        timeout=45,
-    )
+# The few tools the small local model gets when the cloud is down: enough for
+# everyday commands, few enough for a 2B model to pick from reliably.
+LOCAL_TOOLS = frozenset(
+    {
+        "open_app",
+        "close_app",
+        "open_website",
+        "system_status",
+        "media_control",
+        "set_brightness",
+        "set_reminder",
+        "list_reminders",
+        "get_weather",
+        "web_search",
+    }
+)
+
+
+def _local(
+    messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    small = [t for t in tools or [] if t["function"]["name"] in LOCAL_TOOLS]
+    body: dict[str, Any] = {
+        "model": LOCAL_MODEL,
+        # Tool results only make sense to a model that was given tools.
+        "messages": messages
+        if small
+        else [m for m in messages if m.get("role") != "tool"],
+        "max_tokens": 700,
+        # qwen3.5 otherwise "thinks" through the whole token budget and returns
+        # empty content (same fix as OllamaEngine's think=False).
+        "reasoning_effort": "none",
+    }
+    if small:
+        body["tools"] = small
+    r = httpx.post(f"{LOCAL_URL}/v1/chat/completions", json=body, timeout=45)
     r.raise_for_status()
     return r.json()["choices"][0]["message"]
 
@@ -504,13 +527,9 @@ def _chat(
                 logger.warning("Cloud brain rate-limited; retrying in %.1fs", wait)
                 time.sleep(wait)
                 continue
-            logger.warning(
-                "Cloud brain failed (%s); using local %s without tools",
-                exc,
-                LOCAL_MODEL,
-            )
+            logger.warning("Cloud brain failed (%s); using local %s", exc, LOCAL_MODEL)
             break
-    return _local(messages)
+    return _local(messages, tools)
 
 
 def _chat_stream(
@@ -542,11 +561,9 @@ def _chat_stream(
                 time.sleep(wait)
                 continue
             logger.warning(
-                "Cloud brain stream failed (%s); using local %s without tools",
-                exc,
-                LOCAL_MODEL,
+                "Cloud brain stream failed (%s); using local %s", exc, LOCAL_MODEL
             )
-            msg = _local(messages)
+            msg = _local(messages, tools)
             if msg.get("content"):
                 yield msg["content"]
             return msg
@@ -695,6 +712,8 @@ def _run_tool_raw(conv: str, name: str, args: dict[str, Any], said: str = "") ->
 
 _TEXT_CALL = re.compile(r"<function=([\w.-]+)>(.*?)</function>", re.S)
 _TEXT_PARAM = re.compile(r"<parameter=([\w.-]+)>(.*?)</parameter>", re.S)
+# Qwen (the local model) writes {"name": ..., "arguments": {...}} inside the tags.
+_TEXT_JSON_CALL = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
 
 
 def _text_tool_calls(content: str) -> list[dict[str, Any]]:
@@ -708,18 +727,28 @@ def _text_tool_calls(content: str) -> list[dict[str, Any]]:
             v.lower(), int(v) if v.isdigit() else v
         )
 
+    found = [
+        (name, json.dumps({k: coerce(v) for k, v in _TEXT_PARAM.findall(body)}))
+        for name, body in _TEXT_CALL.findall(content)
+    ]
+    for raw in _TEXT_JSON_CALL.findall(content):
+        try:
+            call = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not call.get("name"):  # the regex only matches {...}, so call is a dict
+            continue
+        args = call.get("arguments", call.get("parameters")) or {}
+        found.append(
+            (call["name"], args if isinstance(args, str) else json.dumps(args))
+        )
     return [
         {
             "id": f"text-call-{i}",
             "type": "function",
-            "function": {
-                "name": name,
-                "arguments": json.dumps(
-                    {k: coerce(v) for k, v in _TEXT_PARAM.findall(body)}
-                ),
-            },
+            "function": {"name": name, "arguments": args},
         }
-        for i, (name, body) in enumerate(_TEXT_CALL.findall(content))
+        for i, (name, args) in enumerate(found)
     ]
 
 

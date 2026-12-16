@@ -199,3 +199,62 @@ def test_plain_chat_retries_once_on_short_rate_limit(monkeypatch, slept, local_c
     monkeypatch.setattr(ultron_brain.httpx, "post", lambda *a, **kw: answers.pop(0))
     assert ultron_brain._chat(MSGS, None)["content"] == "Hi"
     assert slept == [1.5] and not local_calls
+
+
+# -- the local fallback keeps a small set of tools ------------------------------
+
+
+def test_local_sends_only_the_small_tool_set(monkeypatch):
+    sent: dict = {}
+
+    def fake_post(url, *, json, timeout, **_kw):
+        sent.update(json)
+        return _FakeResponse({"choices": [{"message": {"content": "ok"}}]})
+
+    monkeypatch.setattr(ultron_brain.httpx, "post", fake_post)
+    every_tool = ultron_brain._tools_for(
+        [{"role": "user", "content": "open youtube in the browser and click play"}]
+    )
+    convo = [
+        *MSGS,
+        {"role": "assistant", "content": "", "tool_calls": []},
+        {"role": "tool", "tool_call_id": "c1", "content": "opened"},
+    ]
+    ultron_brain._local(convo, every_tool)
+    names = {t["function"]["name"] for t in sent["tools"]}
+    assert names and names <= ultron_brain.LOCAL_TOOLS
+    assert {"role": "tool", "tool_call_id": "c1", "content": "opened"} in sent[
+        "messages"
+    ]
+
+
+def test_local_text_tool_call_runs_the_tool(brain, monkeypatch):
+    """qwen writes <tool_call>{json}</tool_call> as text; it must still run."""
+    import httpx
+
+    def cloud_down(*_a, **_kw):
+        raise httpx.ConnectError("OmniRoute is down")
+
+    replies = [
+        '<tool_call>{"name":"open_app","arguments":{"name":"calc"}}</tool_call>',
+        "Opened the calculator.",
+    ]
+    ran: list = []
+    monkeypatch.setattr(brain, "_cloud_deltas", cloud_down)
+    monkeypatch.setattr(
+        brain.httpx,
+        "post",
+        lambda *a, **kw: _FakeResponse(
+            {"choices": [{"message": {"content": replies.pop(0)}}]}
+        ),
+    )
+    monkeypatch.setattr(
+        brain,
+        "_run_tool",
+        lambda conv, name, args, said="": ran.append((name, args)) or "ok",
+    )
+    items = list(brain.reply_events("t", MSGS))
+    assert ran == [("open_app", {"name": "calc"})]
+    assert "".join(i for i in items if isinstance(i, str)).strip() == (
+        "Opened the calculator."
+    )
