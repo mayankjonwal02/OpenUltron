@@ -35,6 +35,10 @@ OMNIROUTE = os.environ.get("OMNIROUTE_URL", "http://127.0.0.1:20128").rstrip("/"
 CLOUD_MODEL = "ultron-free"
 LOCAL_URL = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
 LOCAL_MODEL = os.environ.get("OMNIROUTE_LOCAL_FALLBACK", "qwen3.5:2b")
+# Spoken when no model produced any text, so the user is never left in silence.
+NO_ANSWER = (
+    "Sorry, I didn't get an answer just then. Give me a few seconds and ask again."
+)
 
 _YES = re.compile(
     r"^\s*(yes|yeah|yep|yup|ok(ay)?|sure|send( it| now)?|go ahead|confirm(ed)?|do it|"
@@ -990,6 +994,9 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
                     },
                 ]
                 continue
+            if not shown:  # cloud limited and local empty: never answer with silence
+                yield {"type": "error"}
+                yield NO_ANSWER
             return
         convo.append(
             {
