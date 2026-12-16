@@ -3,6 +3,7 @@ import type React from 'react';
 import { useNavigate } from 'react-router';
 import { History, Mic, MicOff, Send, Settings2, Square, X } from 'lucide-react';
 import { authHeaders, synthesizeSpeech, transcribeAudio } from '../lib/api';
+import { bargesIn, classifyHeard } from '../lib/heard';
 import { drawSphere, fire, makeMesh } from '../lib/neuralSphere';
 import { NeuralOrb } from '../lib/neuralOrb';
 import { OrbParams, demoFrame, resolveOrbState, splitStatusFrames, type Effort, type OrbEvent, type OrbState } from '../lib/orbStates';
@@ -85,8 +86,6 @@ const MAX_UTTERANCE_MS = 20000;
 const IDLE_RECORDER_RESET_MS = 12000;
 const HISTORY_LIMIT = 12;
 const FOLLOW_UP_MS = 30000; // wake word needed again after 30 s of quiet
-// Saying just one of these while Ultron talks stops it, with no reply.
-const STOP_WORDS = /^\s*(ok(ay)?\s+)?((ultron|ultron)\s+)?(stop|wait|hold on|enough|shut up|quiet|ruko|bas|chup)\b[\s.!,]*(ultron|ultron|please)?[\s.!]*$/i;
 const THRESHOLDS = [0.035, 0.026, 0.018, 0.012, 0.008];
 
 function loadSettings(): Settings {
@@ -459,10 +458,12 @@ export function UltronPage() {
       netErrRef.current = 0;
       setHeardLive(live);
       // Barge-in: stop Ultron the moment you start talking over it, not after
-      // your sentence ends. Two words (or "stop"/"wait") so a cough doesn't.
+      // your sentence ends. Two words (or "stop"/"wait") so a cough doesn't,
+      // and only speech that would be answered (so a video can't cut it off).
       const p = phaseRef.current;
       if ((p === 'speaking' || p === 'thinking') && settingsRef.current.bargeIn) {
-        if (live.split(' ').length >= 2 || STOP_WORDS.test(live)) bargeRef.current();
+        const opts = { wakeWord: settingsRef.current.wakeWord, awake: Date.now() < awakeRef.current };
+        if (bargesIn(live, opts)) bargeRef.current();
       }
       window.clearTimeout(timer);
       timer = window.setTimeout(commit, settingsRef.current.pauseMs);
@@ -767,33 +768,26 @@ export function UltronPage() {
   /** Shared by both ears: filter noise, apply the wake word, then answer. */
   const handleHeard = useCallback(
     async (raw: string) => {
-      let said = raw.trim();
+      const said = raw.trim();
       console.info('[ultron] heard:', JSON.stringify(said));
-      // Always listening: speaking over Ultron interrupts it (echo of its own
-      // voice was already filtered out by the recognizer).
-      if (phaseRef.current === 'thinking' || phaseRef.current === 'speaking') {
-        if (!settingsRef.current.bargeIn) return;
-        interrupt();
+      const busy = phaseRef.current === 'thinking' || phaseRef.current === 'speaking';
+      if (busy && !settingsRef.current.bargeIn) return;
+      const heard = classifyHeard(said, {
+        wakeWord: settingsRef.current.wakeWord,
+        awake: Date.now() < awakeRef.current,
+      });
+      if (heard.kind === 'ignore') {
+        if (said) setLog((l) => [...l, { role: 'system', text: `Ignored “${said}” (${heard.why}).` }]);
+        // Background speech (e.g. a video) leaves a reply in progress alone.
+        if (!busy) resume();
+        return;
       }
-      // "stop" / "wait" just silences Ultron (already done above); no reply.
-      if (STOP_WORDS.test(said)) return resume();
-      const ignore = (why: string) => {
-        if (said) setLog((l) => [...l, { role: 'system', text: `Ignored “${said}” (${why}).` }]);
-        resume();
-      };
-      // Whisper hallucinates short filler on near-silence; ignore it.
-      if (said.length < 2 || /^(thank you\.?|you\.?|bye\.?|\.+)$/i.test(said)) return ignore('sounded like noise');
-      if (settingsRef.current.wakeWord) {
-        // ponytail: fuzzy list of how speech-to-text tends to mishear "Ultron".
-        const WAKE = /\b(ultron|ultrons|ultran|altron|alltron|all tron|ul tron|ultra on)\b/i;
-        // Only the first question needs the wake word; follow-ups within
-        // FOLLOW_UP_MS of Ultron finishing a reply are heard directly.
-        const awake = Date.now() < awakeRef.current;
-        if (!awake && !WAKE.test(said)) return ignore('no “Ultron” wake word — turn it off in Settings to talk freely');
-        if (!awake) orbBeat('wakeAt');
-        said = said.replace(new RegExp(`^.*?${WAKE.source}[,.!?]?\\s*`, 'i'), '') || 'Yes?';
-      }
-      await respond(said);
+      // Speaking over Ultron interrupts it (echo of its own voice was already
+      // filtered out by the recognizer); "stop" / "wait" just silences it.
+      if (busy) interrupt();
+      if (heard.kind === 'stop') return resume();
+      if (heard.woke) orbBeat('wakeAt');
+      await respond(heard.said);
     },
     [interrupt, orbBeat, respond, resume],
   );
