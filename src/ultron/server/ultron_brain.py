@@ -384,6 +384,10 @@ def _modules() -> tuple[Any, ...]:
     )
 
 
+def _all_tools() -> list[dict[str, Any]]:
+    return TOOLS + [t for m in _modules() for t in m.TOOLS]
+
+
 # Optional tool groups, sent only when the request is about them: every tool
 # definition counts against the free tier's tokens-per-minute limit (all 45 are
 # ~3K tokens a call). A group used earlier in the conversation stays available
@@ -503,6 +507,17 @@ def _retry_after(exc: httpx.HTTPStatusError) -> float | None:
     return int(minutes or 0) * 60 + secs
 
 
+def _tool_rejected(exc: Exception) -> bool:
+    """The provider refused a call to a tool we didn't send (Groq: 400
+    "attempted to call tool ... which was not in request.tools")."""
+    if not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code != 400:
+        return False
+    try:
+        return "tool" in exc.response.text.lower()
+    except httpx.ResponseNotRead:
+        return False
+
+
 def _retry_wait(exc: Exception, attempt: int) -> float | None:
     """How long to wait before the one cloud retry, or None to go local."""
     if attempt or not isinstance(exc, httpx.HTTPStatusError):
@@ -564,6 +579,14 @@ def _chat_stream(
         except Exception as exc:
             if parts or calls:  # never splice a reply from two models
                 raise
+            if not attempt and tools and _tool_rejected(exc):
+                every = _all_tools()
+                if len(every) > len(tools):  # routing left out the tool it wanted
+                    logger.warning(
+                        "Cloud rejected a tool call; retrying with all tools"
+                    )
+                    body["tools"] = every
+                    continue
             wait = _retry_wait(exc, attempt)
             if wait is not None:
                 logger.warning("Cloud brain rate-limited; retrying in %.1fs", wait)

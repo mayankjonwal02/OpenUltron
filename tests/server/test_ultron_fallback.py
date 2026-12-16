@@ -258,3 +258,31 @@ def test_local_text_tool_call_runs_the_tool(brain, monkeypatch):
     assert "".join(i for i in items if isinstance(i, str)).strip() == (
         "Opened the calculator."
     )
+
+
+def test_rejected_tool_call_retries_with_every_tool(monkeypatch, slept, local_calls):
+    """The model called a tool that routing left out (e.g. browser_read for "read
+    the article I have open"); Groq rejects that with a 400. Retry once with all
+    tools instead of dropping to the local model."""
+    calls = _fake_stream(
+        monkeypatch,
+        [
+            _resp(
+                400,
+                "tool call validation failed: attempted to call tool "
+                "'browser_read' which was not in request.tools",
+            ),
+            _resp(200, OK_STREAM),
+        ],
+    )
+    routed = ultron_brain._tools_for(MSGS)
+    out, msg = _drain(ultron_brain._chat_stream(MSGS, routed))
+    every = {t["function"]["name"] for t in ultron_brain._all_tools()}
+    assert {t["function"]["name"] for t in calls[1]["json"]["tools"]} == every
+    assert out == ["Hi"] and not local_calls and slept == []
+
+
+def test_rejected_call_with_every_tool_goes_local(monkeypatch, slept, local_calls):
+    calls = _fake_stream(monkeypatch, [_resp(400, "tool call validation failed")])
+    out, _ = _drain(ultron_brain._chat_stream(MSGS, ultron_brain._all_tools()))
+    assert len(calls) == 1 and out == ["local answer"]
