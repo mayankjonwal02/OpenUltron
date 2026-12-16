@@ -89,3 +89,113 @@ def test_midstream_failure_is_not_spliced(brain, monkeypatch):
     assert r.status_code == 200
     assert r.text == "Hel Sorry, something went wrong there."
     assert SILENCE_LINE not in r.text
+
+
+# -- fast failover: one short retry on a rate limit, otherwise local -------------
+
+URL = "http://127.0.0.1:20128/v1/chat/completions"
+OK_STREAM = 'data: {"choices":[{"delta":{"content":"Hi"}}]}\n\ndata: [DONE]\n'
+
+
+def _resp(status: int, text: str = "", headers: dict | None = None):
+    import httpx
+
+    return httpx.Response(
+        status, text=text, headers=headers or {}, request=httpx.Request("POST", URL)
+    )
+
+
+def _fake_stream(monkeypatch, responses: list):
+    """Patch httpx.stream to hand out `responses` in order; returns call kwargs."""
+    from contextlib import contextmanager
+
+    calls: list[dict] = []
+
+    @contextmanager
+    def stream(method, url, **kw):
+        calls.append(kw)
+        yield responses.pop(0)
+
+    monkeypatch.setattr(ultron_brain.httpx, "stream", stream)
+    return calls
+
+
+def _drain(gen):
+    out = []
+    while True:
+        try:
+            out.append(next(gen))
+        except StopIteration as stop:
+            return out, stop.value
+
+
+@pytest.fixture
+def slept(monkeypatch):
+    waits: list[float] = []
+    monkeypatch.setattr(ultron_brain.time, "sleep", waits.append)
+    return waits
+
+
+@pytest.fixture
+def local_calls(monkeypatch):
+    seen: list = []
+
+    def local(messages, tools=None):
+        seen.append(messages)
+        return {"role": "assistant", "content": "local answer"}
+
+    monkeypatch.setattr(ultron_brain, "_local", local)
+    return seen
+
+
+def test_short_rate_limit_waits_and_retries_cloud_once(monkeypatch, slept, local_calls):
+    import httpx
+
+    calls = _fake_stream(
+        monkeypatch,
+        [_resp(429, "rate limited", {"Retry-After": "2"}), _resp(200, OK_STREAM)],
+    )
+    out, msg = _drain(ultron_brain._chat_stream(MSGS, []))
+    assert slept == [2.0]
+    assert out == ["Hi"] and msg["content"] == "Hi"
+    assert len(calls) == 2 and not local_calls
+    assert calls[0]["timeout"] == httpx.Timeout(20.0, connect=3.0)
+
+
+def test_long_rate_limit_goes_local(monkeypatch, slept, local_calls):
+    _fake_stream(
+        monkeypatch, [_resp(429, "Please try again in 12.5s. Need more tokens?")]
+    )
+    out, msg = _drain(ultron_brain._chat_stream(MSGS, []))
+    assert slept == []
+    assert out == ["local answer"] and len(local_calls) == 1
+
+
+def test_unavailable_goes_local_at_once(monkeypatch, slept, local_calls):
+    calls = _fake_stream(
+        monkeypatch, [_resp(503, "all targets were skipped by pre-dispatch filters")]
+    )
+    out, _ = _drain(ultron_brain._chat_stream(MSGS, []))
+    assert slept == [] and len(calls) == 1
+    assert out == ["local answer"] and len(local_calls) == 1
+
+
+def test_retry_after_reads_groq_minutes_and_seconds():
+    import httpx
+
+    exc = httpx.HTTPStatusError(
+        "429",
+        request=httpx.Request("POST", URL),
+        response=_resp(429, "Please try again in 1m2.5s."),
+    )
+    assert ultron_brain._retry_after(exc) == 62.5
+
+
+def test_plain_chat_retries_once_on_short_rate_limit(monkeypatch, slept, local_calls):
+    answers = [
+        _resp(429, "Please try again in 1.5s."),
+        _resp(200, '{"choices":[{"message":{"role":"assistant","content":"Hi"}}]}'),
+    ]
+    monkeypatch.setattr(ultron_brain.httpx, "post", lambda *a, **kw: answers.pop(0))
+    assert ultron_brain._chat(MSGS, None)["content"] == "Hi"
+    assert slept == [1.5] and not local_calls

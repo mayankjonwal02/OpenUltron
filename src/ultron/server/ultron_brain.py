@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import smtplib
+import time
 from datetime import datetime
 from email.header import decode_header, make_header
 from email.message import EmailMessage
@@ -443,6 +444,41 @@ def _local(messages: list[dict[str, Any]]) -> dict[str, Any]:
     return r.json()["choices"][0]["message"]
 
 
+# Cloud calls fail fast so the local fallback can still answer in time.
+_CLOUD_TIMEOUT = httpx.Timeout(20.0, connect=3.0)
+_MAX_RETRY_WAIT = 8.0  # seconds; a longer rate-limit wait goes local instead
+_RETRY_HINT = re.compile(r"try again in (?:(\d+)m)?([\d.]+)(ms|s)\b", re.I)
+
+
+def _retry_after(exc: httpx.HTTPStatusError) -> float | None:
+    """Seconds a 429 asks us to wait: the Retry-After header, else the
+    provider's "try again in 1m2.5s" text. None if not a rate limit."""
+    if exc.response.status_code != 429:
+        return None
+    header = exc.response.headers.get("retry-after", "")
+    try:
+        return float(header)
+    except ValueError:
+        pass
+    try:
+        m = _RETRY_HINT.search(exc.response.text)
+    except httpx.ResponseNotRead:
+        return None
+    if not m:
+        return None
+    minutes, amount, unit = m.groups()
+    secs = float(amount) / (1000 if unit.lower() == "ms" else 1)
+    return int(minutes or 0) * 60 + secs
+
+
+def _retry_wait(exc: Exception, attempt: int) -> float | None:
+    """How long to wait before the one cloud retry, or None to go local."""
+    if attempt or not isinstance(exc, httpx.HTTPStatusError):
+        return None
+    wait = _retry_after(exc)
+    return wait if wait is not None and wait <= _MAX_RETRY_WAIT else None
+
+
 def _chat(
     messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None
 ) -> dict[str, Any]:
@@ -455,15 +491,26 @@ def _chat(
     }
     if tools:
         body["tools"] = tools
-    try:
-        r = httpx.post(f"{OMNIROUTE}/v1/chat/completions", json=body, timeout=60)
-        r.raise_for_status()
-        return r.json()["choices"][0]["message"]
-    except Exception as exc:
-        logger.warning(
-            "Cloud brain failed (%s); using local %s without tools", exc, LOCAL_MODEL
-        )
-        return _local(messages)
+    for attempt in range(2):
+        try:
+            r = httpx.post(
+                f"{OMNIROUTE}/v1/chat/completions", json=body, timeout=_CLOUD_TIMEOUT
+            )
+            r.raise_for_status()
+            return r.json()["choices"][0]["message"]
+        except Exception as exc:
+            wait = _retry_wait(exc, attempt)
+            if wait is not None:
+                logger.warning("Cloud brain rate-limited; retrying in %.1fs", wait)
+                time.sleep(wait)
+                continue
+            logger.warning(
+                "Cloud brain failed (%s); using local %s without tools",
+                exc,
+                LOCAL_MODEL,
+            )
+            break
+    return _local(messages)
 
 
 def _chat_stream(
@@ -480,55 +527,71 @@ def _chat_stream(
     }
     if tools:
         body["tools"] = tools
-    content, calls = "", {}
-    try:
-        with httpx.stream(
-            "POST", f"{OMNIROUTE}/v1/chat/completions", json=body, timeout=60
-        ) as r:
-            r.raise_for_status()
-            for line in r.iter_lines():
-                if not line.startswith("data:"):
-                    continue
-                data = line[5:].strip()
-                if data == "[DONE]":
-                    break
-                choice = (json.loads(data).get("choices") or [{}])[0]
-                delta = choice.get("delta") or choice.get("message") or {}
-                if delta.get("content"):
-                    content += delta["content"]
-                    yield delta["content"]
-                for tc in delta.get("tool_calls") or []:
-                    slot = calls.setdefault(
-                        tc.get("index", len(calls)),
-                        {
-                            "id": "",
-                            "type": "function",
-                            "function": {"name": "", "arguments": ""},
-                        },
-                    )
-                    fn = tc.get("function") or {}
-                    slot["id"] = tc.get("id") or slot["id"]
-                    slot["function"]["name"] = (
-                        slot["function"]["name"] or fn.get("name") or ""
-                    )
-                    slot["function"]["arguments"] += fn.get("arguments") or ""
-    except Exception as exc:
-        if content or calls:
-            raise
-        logger.warning(
-            "Cloud brain stream failed (%s); using local %s without tools",
-            exc,
-            LOCAL_MODEL,
-        )
-        msg = _local(messages)
-        if msg.get("content"):
-            yield msg["content"]
-        return msg
+    parts: list[str] = []
+    calls: dict[int, dict[str, Any]] = {}
+    for attempt in range(2):
+        try:
+            yield from _cloud_deltas(body, calls, parts)
+            break
+        except Exception as exc:
+            if parts or calls:  # never splice a reply from two models
+                raise
+            wait = _retry_wait(exc, attempt)
+            if wait is not None:
+                logger.warning("Cloud brain rate-limited; retrying in %.1fs", wait)
+                time.sleep(wait)
+                continue
+            logger.warning(
+                "Cloud brain stream failed (%s); using local %s without tools",
+                exc,
+                LOCAL_MODEL,
+            )
+            msg = _local(messages)
+            if msg.get("content"):
+                yield msg["content"]
+            return msg
     return {
         "role": "assistant",
-        "content": content,
+        "content": "".join(parts),
         "tool_calls": [calls[k] for k in sorted(calls)] or None,
     }
+
+
+def _cloud_deltas(body: dict[str, Any], calls: dict, parts: list[str]):
+    """Stream one cloud completion: yield text deltas (also kept in `parts`)
+    and collect tool-call fragments into `calls`. Raises on HTTP/network errors."""
+    with httpx.stream(
+        "POST", f"{OMNIROUTE}/v1/chat/completions", json=body, timeout=_CLOUD_TIMEOUT
+    ) as r:
+        if r.status_code >= 400:
+            r.read()  # so the error carries the body (the "try again in" hint)
+        r.raise_for_status()
+        for line in r.iter_lines():
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            choice = (json.loads(data).get("choices") or [{}])[0]
+            delta = choice.get("delta") or choice.get("message") or {}
+            if delta.get("content"):
+                parts.append(delta["content"])
+                yield delta["content"]
+            for tc in delta.get("tool_calls") or []:
+                slot = calls.setdefault(
+                    tc.get("index", len(calls)),
+                    {
+                        "id": "",
+                        "type": "function",
+                        "function": {"name": "", "arguments": ""},
+                    },
+                )
+                fn = tc.get("function") or {}
+                slot["id"] = tc.get("id") or slot["id"]
+                slot["function"]["name"] = (
+                    slot["function"]["name"] or fn.get("name") or ""
+                )
+                slot["function"]["arguments"] += fn.get("arguments") or ""
 
 
 def _run_tool(conv: str, name: str, args: dict[str, Any], said: str = "") -> str:
