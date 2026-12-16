@@ -33,7 +33,16 @@ from ultron.server.ultron_safety import log_action, recent_actions, redact
 logger = logging.getLogger(__name__)
 
 OMNIROUTE = os.environ.get("OMNIROUTE_URL", "http://127.0.0.1:20128").rstrip("/")
-CLOUD_MODEL = "ultron-free"
+
+
+def _cloud_model() -> str:
+    """The OmniRoute combo to call: the first OMNIROUTE_MODELS entry, as
+    OmniRouteEngine.list_models reads it (default ``ultron-free``)."""
+    raw = os.environ.get("OMNIROUTE_MODELS", "ultron-free")
+    return next((m.strip() for m in raw.split(",") if m.strip()), "ultron-free")
+
+
+CLOUD_MODEL = _cloud_model()
 LOCAL_URL = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
 LOCAL_MODEL = os.environ.get("OMNIROUTE_LOCAL_FALLBACK", "qwen3.5:2b")
 # Spoken when no model produced any text, so the user is never left in silence.

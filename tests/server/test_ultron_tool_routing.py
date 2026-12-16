@@ -76,3 +76,11 @@ def test_stream_sends_the_routed_tools(monkeypatch):
     )
     assert seen and "open_app" in seen[0]
     assert not any(n.startswith("bugbounty_") for n in seen[0])
+
+
+def test_cloud_model_follows_omniroute_models(monkeypatch):
+    """Same combo name as OmniRouteEngine.list_models: first OMNIROUTE_MODELS entry."""
+    monkeypatch.setenv("OMNIROUTE_MODELS", " my-combo , backup")
+    assert ultron_brain._cloud_model() == "my-combo"
+    monkeypatch.delenv("OMNIROUTE_MODELS")
+    assert ultron_brain._cloud_model() == "ultron-free"
