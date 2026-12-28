@@ -86,7 +86,10 @@ def _env_secrets() -> list[str]:
 def redact(text: str) -> str:
     if not text:
         return text
-    for value in _env_secrets():
+    from ultron.server import brain_endpoint
+
+    own_key = brain_endpoint.load()["api_key"]
+    for value in _env_secrets() + ([own_key] if len(own_key) >= 8 else []):
         text = text.replace(value, HIDDEN)
     for pat in _PATTERNS:
         text = pat.sub(HIDDEN, text)

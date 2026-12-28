@@ -50,6 +50,12 @@ describe('OrbParams', () => {
 });
 
 describe('splitStatusFrames', () => {
+  it('keeps an endpoint notice out of the spoken text', () => {
+    expect(splitStatusFrames('\x1e{"type":"notice","text":"Endpoint is failing."}\nHello')).toEqual({
+      text: 'Hello', events: [{ type: 'notice', text: 'Endpoint is failing.' }], rest: '',
+    });
+  });
+
   it('passes plain text through', () => {
     expect(splitStatusFrames('Done, sir.')).toEqual({ text: 'Done, sir.', events: [], rest: '' });
   });

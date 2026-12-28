@@ -6,6 +6,7 @@ import { authHeaders, synthesizeSpeech, transcribeAudio } from '../lib/api';
 import { bargesIn, classifyHeard } from '../lib/heard';
 import { drawSphere, fire, makeMesh } from '../lib/neuralSphere';
 import { NeuralOrb } from '../lib/neuralOrb';
+import { BrainEndpointSettings, getBrain, putBrain, type BrainConfig } from '../components/BrainEndpointSettings';
 import { OrbParams, demoFrame, resolveOrbState, splitStatusFrames, type Effort, type OrbEvent, type OrbState } from '../lib/orbStates';
 
 /**
@@ -50,7 +51,7 @@ type Settings = {
   browserVoice: string; // '' = best British voice available
   kokoroVoice: string;
   rate: number;
-  model: 'ultron-free' | 'qwen3.5:2b';
+  model: 'ultron-free' | 'qwen3.5:2b' | 'custom'; // custom = the endpoint saved on the server
   replyStyle: 'short' | 'detailed';
   callMe: string;
   creator: string; // used only on this PC, never sent to the cloud model
@@ -282,6 +283,32 @@ export function UltronPage() {
       }
       return next;
     });
+
+  // The custom endpoint lives on the server, which the desktop voice and Telegram use too, so the
+  // server decides between cloud and custom. "Local only" stays a choice of this window.
+  const [brain, setBrain] = useState<BrainConfig | null>(null);
+  const [endpointOpen, setEndpointOpen] = useState(false);
+  const [brainError, setBrainError] = useState('');
+  const applyBrain = useCallback((c: BrainConfig, choose = false) => {
+    setBrain(c);
+    const model = c.enabled ? 'custom' : 'ultron-free';
+    if (choose || settingsRef.current.model !== LOCAL_MODEL) update({ model });
+  }, []);
+  const refreshBrain = useCallback(() => getBrain().then((c) => applyBrain(c)).catch(() => undefined), [applyBrain]);
+  useEffect(() => { void refreshBrain(); }, [refreshBrain]);
+  const chooseBrain = async (v: Settings['model']) => {
+    setBrainError('');
+    setEndpointOpen(v === 'custom'); // it takes over on "Save and use"
+    if (v === LOCAL_MODEL) update({ model: v });
+    else if (v === 'ultron-free') {
+      try {
+        applyBrain(await putBrain({ enabled: false }), true);
+      } catch (e) {
+        setBrainError(`Couldn't switch to Cloud: ${(e as Error).message}`);
+      }
+    }
+  };
+  const brainProblem = settings.model === 'custom' ? brain?.problem : null;
 
   // Ultron's look (orb or humanoid) is saved on the server, so a voice command, this panel and the
   // Settings page agree. It is kept apart from the orb settings: switching must not restart the mic loop.
@@ -625,6 +652,8 @@ export function UltronPage() {
       const routes: Array<[string, object, HeadersInit]> =
         s.model === LOCAL_MODEL
           ? [['/v1/chat/completions', body, authHeaders()]]
+          : s.model === 'custom'
+          ? [] // the brain falls back to Ollama itself; the routes below would reach OmniRoute
           : [
               // reasoning_effort none: Nemotron otherwise "thinks" silently first
               // (~1.7s vs 0.6s to first word); every combo model accepts it.
@@ -670,6 +699,7 @@ export function UltronPage() {
             const o = orbRef.current;
             if (ev.type === 'effort') o.effort = ev.level;
             else if (ev.type === 'tool') o.tools = Math.max(0, o.tools + (ev.phase === 'start' ? 1 : -1));
+            else if (ev.type === 'notice') setBrain((b) => b && { ...b, problem: ev.text });
             else if (ev.type === 'error') orbBeat('errorAt');
           };
           for (;;) {
@@ -684,6 +714,7 @@ export function UltronPage() {
           if (runId !== runIdRef.current) return;
         } finally {
           orbRef.current.tools = 0;
+          if (s.model === 'custom') void refreshBrain(); // clears the banner once it answers again
         }
       }
       for (const [url, req, headers] of full ? [] : routes) {
@@ -700,7 +731,7 @@ export function UltronPage() {
       }
       if (!full && runId === runIdRef.current) {
         orbBeat('errorAt');
-        setLog((l) => [...l.slice(0, -1), { role: 'system', text: 'No model answered. Check OmniRoute and Ollama.' }]);
+        setLog((l) => [...l.slice(0, -1), { role: 'system', text: s.model === 'custom' ? 'No model answered. Check your endpoint and Ollama.' : 'No model answered. Check OmniRoute and Ollama.' }]);
       }
       speak(pending);
       await playing;
@@ -716,7 +747,7 @@ export function UltronPage() {
       abortRef.current = null;
       resume();
     },
-    [go, orbBeat, playBrowser, playKokoro, resume, say],
+    [go, orbBeat, playBrowser, playKokoro, refreshBrain, resume, say],
   );
 
   /** Speak a server event (fired reminder, morning brief) without asking the model. */
@@ -1118,7 +1149,9 @@ export function UltronPage() {
           <div hidden={folded.sys}>
           <dl>
             <dt>Brain</dt>
-            <dd>{settings.model === 'ultron-free' ? 'Cloud · auto-fallback' : 'Local only'}</dd>
+            <dd title={settings.model === 'custom' ? brain?.model : undefined}>
+              {settings.model === LOCAL_MODEL ? 'Local only' : settings.model === 'ultron-free' ? 'Cloud · auto-fallback' : brainProblem ? 'Custom failing · using Ollama' : `Custom · ${brain?.model ?? ''}`}
+            </dd>
             <dt>Ears</dt>
             <dd>{settings.ears === 'browser' ? `Browser · ${settings.lang}` : 'Whisper · local'}</dd>
             <dt>Voice</dt>
@@ -1149,6 +1182,8 @@ export function UltronPage() {
           </div>
         </aside>
       </main>
+
+      <div role="status">{brainProblem && <p className="jv-alert">{brainProblem}</p>}</div>
 
       <form className="jv-bar" onSubmit={sendTyped}>
         <button type="button" className={`jv-mic ${listening ? 'on' : ''}`} onClick={onCore} aria-label={listening ? 'Stop listening' : 'Start listening'}>
@@ -1234,11 +1269,23 @@ export function UltronPage() {
 
             <label>
               Brain
-              <select value={settings.model} onChange={(e) => update({ model: e.target.value as Settings['model'] })}>
+              <select value={endpointOpen ? 'custom' : settings.model} onChange={(e) => void chooseBrain(e.target.value as Settings['model'])}>
                 <option value="ultron-free">Cloud first (fast, free, auto-fallback)</option>
                 <option value="qwen3.5:2b">Local only (private, slower)</option>
+                <option value="custom">Custom endpoint (OpenAI-compatible)</option>
               </select>
             </label>
+            {brainError && <p className="jv-hint jv-bad" role="alert">{brainError}</p>}
+            {(endpointOpen || settings.model === 'custom') && (
+              <BrainEndpointSettings
+                key={brain ? 'loaded' : 'loading'}
+                config={brain}
+                onSaved={(c, use) => {
+                  if (use) setEndpointOpen(false);
+                  applyBrain(c, use);
+                }}
+              />
+            )}
 
             <label>
               Speech recognition
@@ -1337,7 +1384,7 @@ export function UltronPage() {
               Say “Ultron” to start (follow-ups within 30 s don’t need it)
             </label>
 
-            <button className="jv-reset" onClick={() => update(DEFAULTS)}>
+            <button className="jv-reset" onClick={() => update({ ...DEFAULTS, model: brain?.enabled ? 'custom' : DEFAULTS.model })}>
               Reset to defaults
             </button>
           </aside>
@@ -1380,6 +1427,8 @@ const CSS = `
 .jv-ultron b{color:var(--acc)}
 .jv-system{color:#ffb4a8;font-size:13px}
 .jv-hint{margin:0;color:var(--muted);font-size:14px}
+.jv-bad{color:#ff9d8a}
+.jv-alert{position:relative;z-index:1;width:min(760px,calc(100% - 32px));margin:0 auto 10px;padding:10px 14px;border:1px solid #ffb35c;border-radius:12px;background:#2a1604;color:#ffd9a8;font-size:14px}
 .jv-dots{animation:jv-blink 1s steps(2) infinite}
 .jv-sys{align-self:center;margin:0}
 .jv-sub-h{margin-top:18px!important}
@@ -1452,13 +1501,17 @@ const CSS = `
 .jv-drawer label,.jv-drawer fieldset{display:flex;flex-direction:column;gap:8px;margin:0;padding:0;border:0;font-size:14px;color:var(--muted)}
 .jv-drawer legend{margin-bottom:8px}
 .jv-drawer output{float:right;color:var(--text)}
-.jv-drawer select,.jv-drawer label>input:not([type]){height:44px;padding:0 10px;border:1px solid var(--line);border-radius:10px;background:#0a1a22;color:var(--text);font-size:15px}
+.jv-drawer select,.jv-drawer label>input:not([type]),.jv-endpoint label>input{height:44px;padding:0 10px;border:1px solid var(--line);border-radius:10px;background:#0a1a22;color:var(--text);font-size:15px}
 .jv-drawer input[type=range]{accent-color:var(--acc);height:28px}
 .jv-check{flex-direction:row!important;align-items:center;gap:12px!important;min-height:44px;color:var(--text)!important}
 .jv-check input{width:20px;height:20px;accent-color:var(--acc)}
 .jv-swatches{display:flex;gap:12px}
 .jv-swatches button{width:44px;height:44px;border-radius:50%;border:2px solid transparent;background:var(--sw);cursor:pointer;box-shadow:0 0 12px color-mix(in srgb,var(--sw) 50%,transparent)}
 .jv-swatches button.on{border-color:#fff}
+.jv-drawer .jv-endpoint{gap:14px;min-width:0;padding:14px;border:1px solid var(--line);border-radius:12px}
+.jv-endpoint select{width:100%}
+.jv-endpoint button:disabled{opacity:.5;cursor:default}
+.jv-drawer .jv-primary{border-color:var(--acc);color:var(--text)}
 .jv-reset{height:44px;border:1px solid var(--line);border-radius:10px;background:transparent;color:var(--muted);cursor:pointer}
 .jv-reset:hover{color:var(--text);border-color:var(--acc)}
 .sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
