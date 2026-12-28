@@ -488,28 +488,39 @@ def read_screen(question: str, monitor: int = 0) -> str:
     img.thumbnail((896, 896))
     buf = io.BytesIO()
     img.convert("RGB").save(buf, "JPEG", quality=70)
-    r = httpx.post(
-        f"{LOCAL_URL}/api/chat",
-        timeout=180,
-        json={
-            "model": VISION_MODEL,
-            "stream": False,
-            "think": False,
-            "keep_alive": VISION_KEEP,
-            "options": {
-                "num_ctx": 8192,
-                "num_gpu": int(os.environ.get("ULTRON_NUM_GPU", "999")),
+    try:
+        r = httpx.post(
+            f"{LOCAL_URL}/api/chat",
+            timeout=180,
+            json={
+                "model": VISION_MODEL,
+                "stream": False,
+                "think": False,
+                "keep_alive": VISION_KEEP,
+                "options": {
+                    "num_ctx": 8192,
+                    "num_gpu": int(os.environ.get("ULTRON_NUM_GPU", "999")),
+                },
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": (question or "Describe what is on this screen.")
+                        + " Answer briefly in plain English.",
+                        "images": [base64.b64encode(buf.getvalue()).decode()],
+                    }
+                ],
             },
-            "messages": [
-                {
-                    "role": "user",
-                    "content": (question or "Describe what is on this screen.")
-                    + " Answer briefly in plain English.",
-                    "images": [base64.b64encode(buf.getvalue()).decode()],
-                }
-            ],
-        },
-    )
+        )
+    except httpx.ConnectError:  # escaping, this was blamed on the brain's endpoint
+        return (
+            "I can't read your screen: that uses Ollama on this PC, "
+            "and it isn't running."
+        )
+    if getattr(r, "status_code", 200) == 404:
+        return (
+            f"I can't read your screen: Ollama doesn't have {VISION_MODEL}. "
+            f"Run: ollama pull {VISION_MODEL}"
+        )
     r.raise_for_status()
     return (r.json().get("message", {}).get("content") or "").strip()
 

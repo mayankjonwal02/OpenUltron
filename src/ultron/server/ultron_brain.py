@@ -1727,6 +1727,37 @@ def _recent_steps(window_s: float = 600) -> str:
     )
 
 
+def _model_facts() -> str:
+    """Which model and provider answer right now, as a sentence to say or be told."""
+    own = brain_endpoint.public()
+    if own["enabled"]:
+        host = urlparse(own["base_url"]).hostname or ""
+        here = host in ("localhost", "::1") or host.startswith("127.")
+        if own["problem"]:
+            return (
+                f"I'm set to {own['model']} through your custom endpoint, but it is "
+                f"failing, so local Ollama ({LOCAL_MODEL}) is standing in."
+            )
+        where = ", on this PC" if here else ""
+        return f"I'm using {own['model']} through your custom endpoint{where}."
+    name = os.environ.get("ULTRON_PROVIDER", "").strip().lower()
+    provider = _provider_name() if name in PROVIDERS else "OmniRoute"
+    model = _wiring()[1]
+    text = f"I'm using {model} through {provider}."
+    # OmniRoute's combos hide the real model, and Ollama may have stood in.
+    last = _BRAIN["model"]
+    return text + (
+        f" My last answer came from {last}." if last and last != model else ""
+    )
+
+
+def _setup_note() -> str:
+    return (
+        " Your setup, only for questions about your model or provider (who you are is "
+        f"still Ultron): {_model_facts()}"
+    )
+
+
 def _self_awareness() -> str:
     """Ultron's own background work, so it reports facts and never guesses progress."""
     from ultron.server import self_dev
@@ -1792,6 +1823,7 @@ def _pilot(on: bool) -> str:
     return pilot_mode.set_on(on)
 
 
+_MODEL = r"((ai|language) model|model|llm)"
 _INSTANT: list[tuple[re.Pattern[str], Any]] = [
     (
         re.compile(
@@ -1800,6 +1832,20 @@ _INSTANT: list[tuple[re.Pattern[str], Any]] = [
             re.I,
         ),
         lambda m: _pilot(False),
+    ),
+    (
+        # Answered here: a small model gets its own name wrong. Whole sentence only, and
+        # not a bare "what model is this?", which may be about what the camera sees.
+        re.compile(
+            rf"(tell me )?((which|what) (exact )?{_MODEL} ("
+            r"(are you|you are|you're|do you) (currently |now )?(us(e|ing)|runn?(ing)?)( on)?"
+            r"|(is|are) (currently |now )?(active|in use|running))"
+            r"|(which|what) ((ai|language) model|llm) (is this|are you)"
+            rf"|what('?s| is) your (current |active )?{_MODEL})"
+            r"( (right now|now|currently|at the moment))?",
+            re.I,
+        ),
+        lambda m: _model_facts(),
     ),
     (
         re.compile(
@@ -2406,7 +2452,7 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
     )
     guard = {
         "role": "system",
-        "content": f"{_guard_prompt()}{memory}{_self_awareness()}{_recent_steps()} Current local time: {datetime.now():%A %d %B %Y, %I:%M %p}."
+        "content": f"{_guard_prompt()}{memory}{_setup_note()}{_self_awareness()}{_recent_steps()} Current local time: {datetime.now():%A %d %B %Y, %I:%M %p}."
         + (_ADHD_STYLE if _adhd_on() else ""),
     }
     said_before = [
