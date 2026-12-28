@@ -262,7 +262,10 @@ def _stream(messages: list[dict[str, Any]]):  # -> Iterator[str]
         "stream": True,
     }
     tries = [body]
-    if not headers:  # OmniRoute: Pilot's own model first, the brain's if that fails
+    own = b._own(url)
+    if own:  # the endpoint saved in Settings: it has only the user's model
+        b._fit(url, body)
+    elif not headers:  # OmniRoute: Pilot's own model first, the brain's if that fails
         body["reasoning_effort"] = "none"
         if time.time() > _SLOW["until"]:
             tries.insert(0, {**body, "model": MODEL})
@@ -276,6 +279,9 @@ def _stream(messages: list[dict[str, Any]]):  # -> Iterator[str]
         except (httpx.HTTPError, TimeoutError) as exc:
             if began:  # never repeat a line it already wrote
                 raise
+            if b._adapt(url, req, exc):
+                tries.append(req)
+                continue
             if not last:
                 _SLOW["until"] = time.time() + SLOW_S
                 logger.warning("Pilot model %s failed; using the brain's", req["model"])
@@ -286,7 +292,10 @@ def _stream(messages: list[dict[str, Any]]):  # -> Iterator[str]
             logger.warning(
                 "Pilot cloud failed (%s); using local %s", exc, b.LOCAL_MODEL
             )
-            _status(f"Using local {b.LOCAL_MODEL} (cloud failed)")
+            if own:
+                _status(b._own_failed(exc)["text"])
+            else:
+                _status(f"Using local {b.LOCAL_MODEL} (cloud failed)")
             try:
                 for piece in b._local_stream(messages):
                     yield piece

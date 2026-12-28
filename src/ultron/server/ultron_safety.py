@@ -268,7 +268,10 @@ def _looks_like_credential(value: str) -> bool:
 def redact(text: str) -> str:
     if not text:
         return text
-    for value in (*_env_secrets(), *_file_secrets()):
+    from ultron.server import brain_endpoint
+
+    own = brain_endpoint.load()["api_key"]
+    for value in (*_env_secrets(), *_file_secrets(), *([own] if len(own) >= 8 else [])):
         text = text.replace(value, HIDDEN)
     for pat in _PATTERNS:
         text = pat.sub(HIDDEN, text)

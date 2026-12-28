@@ -6,6 +6,8 @@ import { authHeaders, fetchUltronDiagnostics, synthesizeSpeech, transcribeAudio 
 import { cameraCommand, checkLink, fetchHistory, hub, isSynced, listenOnce, loadLink, logTurn, LOOK_SAID, askedLook, lookCommand, onPhone, saveLink, shownLook, speakNative, stopNative, type Cam, type PhoneLink } from '../lib/phone';
 import { drawSphere, fire, makeMesh } from '../lib/neuralSphere';
 import { isHindi, replyIn, replyLanguage } from '../lib/language';
+import { bargesIn, classifyHeard } from '../lib/heard';
+import { BrainEndpointSettings, getEndpoint, putEndpoint, type EndpointConfig } from '../components/BrainEndpointSettings';
 import { isBargeIn, isPastEcho, shouldBargeIn, STOP_WORDS } from '../lib/echo';
 import { afterReply, backoff, BANNER, isDown, type Refusal } from '../lib/refusal';
 import { checkNoAudio, checkOwnerPcm, ignoredNote, isIgnoredNote, type Verdict } from '../lib/voiceCheck';
@@ -88,7 +90,7 @@ export type Settings = {
   browserVoice: string; // '' = best British voice available
   kokoroVoice: string;
   rate: number;
-  model: 'ultron-free' | 'qwen3.5:2b';
+  model: 'ultron-free' | 'qwen3.5:2b' | 'custom'; // custom = the endpoint saved on the server
   replyStyle: 'short' | 'detailed';
   callMe: string;
   creator: string; // used only on this PC, never sent to the cloud model
@@ -641,6 +643,33 @@ export function UltronPage() {
       return next;
     });
 
+  // The custom endpoint lives on the server, which the desktop voice and Telegram use too, so the
+  // server decides between cloud and custom. "Local only" stays a choice of this window.
+  const [endpoint, setEndpoint] = useState<EndpointConfig | null>(null);
+  const [endpointOpen, setEndpointOpen] = useState(false);
+  const [endpointError, setEndpointError] = useState('');
+  const applyEndpoint = useCallback((c: EndpointConfig, choose = false) => {
+    setEndpoint(c);
+    const model = c.enabled ? 'custom' : 'ultron-free';
+    if (choose || settingsRef.current.model !== LOCAL_MODEL) update({ model });
+  }, []);
+  const refreshEndpoint = useCallback(() => getEndpoint().then((c) => applyEndpoint(c)).catch(() => undefined), [applyEndpoint]);
+  useEffect(() => { void refreshEndpoint(); }, [refreshEndpoint]);
+  const chooseBrain = async (v: Settings['model']) => {
+    setEndpointError('');
+    setEndpointOpen(v === 'custom'); // it takes over on "Save and use"
+    if (v === LOCAL_MODEL) update({ model: v });
+    else if (v === 'ultron-free') {
+      try {
+        applyEndpoint(await putEndpoint({ enabled: false }), true);
+      } catch (e) {
+        setEndpointError(`Couldn't switch to Cloud: ${(e as Error).message}`);
+      }
+    }
+  };
+  const endpointProblem = settings.model === 'custom' ? endpoint?.problem : null;
+  const resetSettings = () => update({ ...DEFAULTS, model: endpoint?.enabled ? 'custom' : DEFAULTS.model });
+
   // Ultron's look (orb or humanoid) is saved on the server, so a voice command, this panel and the
   // Settings page agree. It is kept apart from the orb settings: switching must not restart the mic loop.
   const [look, setLookState] = useState<Look>(onPhone() ? settings.look : 'orb');
@@ -871,7 +900,9 @@ export function UltronPage() {
       // over it only counts while it is actually speaking. During "thinking"
       // a late result of the user's own question must not abort the reply.
       const p = phaseRef.current;
-      if (shouldBargeIn(p, live, spokenRef.current, settingsRef.current.bargeIn)) bargeRef.current();
+      // And only speech that would be answered: with the wake word on, a video can't cut it off.
+      const opts = { wakeWord: settingsRef.current.wakeWord, awake: Date.now() < awakeRef.current };
+      if (shouldBargeIn(p, live, spokenRef.current, settingsRef.current.bargeIn) && bargesIn(live, opts)) bargeRef.current();
       window.clearTimeout(timer);
       timer = window.setTimeout(commit, settingsRef.current.pauseMs);
     };
@@ -1157,6 +1188,8 @@ export function UltronPage() {
       const body = { model: s.model, messages, temperature: 0.6, max_tokens: s.replyStyle === 'short' ? 300 : 900 };
       const routes: Array<[string, object, HeadersInit]> = !isSynced()
         ? [] // the phone's own brains answer below
+        : s.model === 'custom'
+        ? [] // the brain falls back to Ollama itself; the routes below would reach OmniRoute
         : onPhone()
           ? [[`${hub()}/v1/chat/completions`, { ...body, model: LOCAL_MODEL }, authHeaders()]] // /omni is the PC's dev proxy only
           : s.model === LOCAL_MODEL
@@ -1241,6 +1274,7 @@ export function UltronPage() {
               if (ev.phase === 'start' && visionRef.current && /^(browser_|desktop_|open_app|open_website)/.test(ev.name))
                 visionMini.current?.();
             }
+            else if (ev.type === 'notice') setEndpoint((c) => c && { ...c, problem: ev.text });
             else if (ev.type === 'error') {
               orbBeat('errorAt');
               const detail: BrainErrorDetail | undefined = ev.detail;
@@ -1274,6 +1308,7 @@ export function UltronPage() {
           if (runId !== runIdRef.current) return;
         } finally {
           orbRef.current.tools = 0;
+          if (s.model === 'custom') void refreshEndpoint(); // clears the banner once it answers again
           pollRef.current?.(); // "vision mode" and similar commands show at once
         }
       }
@@ -1334,7 +1369,7 @@ export function UltronPage() {
       abortRef.current = null;
       resume();
     },
-    [go, orbBeat, playBrowser, playKokoro, resume, say],
+    [go, orbBeat, playBrowser, playKokoro, refreshEndpoint, resume, say],
   );
 
   /** Speak a server event (fired reminder, morning brief) without asking the model. */
@@ -1398,35 +1433,29 @@ export function UltronPage() {
   /** Shared by both ears: filter noise, apply the wake word, then answer. */
   const handleHeard = useCallback(
     async (raw: string) => {
-      let said = raw.trim();
+      const said = raw.trim();
       console.info('[ultron] heard:', JSON.stringify(said));
-      // Always listening: speaking over Ultron interrupts it (echo of its own
-      // voice was already filtered out by the recognizer).
-      if (phaseRef.current === 'thinking' || phaseRef.current === 'speaking') {
+      const busy = phaseRef.current === 'thinking' || phaseRef.current === 'speaking';
+      if (busy) {
         if (!settingsRef.current.bargeIn) return;
         // Only you stop it: a stop word, or words that are mostly not its own.
         if (!STOP_WORDS.test(said) && !isBargeIn(said, spokenRef.current)) return;
-        interrupt();
       }
-      // "stop" / "wait" just silences Ultron (already done above); no reply.
-      if (STOP_WORDS.test(said)) return resume();
-      const ignore = (why: string) => {
-        if (said) setLog((l) => [...l, { role: 'system', text: `Ignored “${said}” (${why}).` }]);
-        resume();
-      };
-      // Whisper hallucinates short filler on near-silence; ignore it.
-      if (said.length < 2 || /^(thank you\.?|you\.?|bye\.?|\.+)$/i.test(said)) return ignore('sounded like noise');
-      if (settingsRef.current.wakeWord) {
-        // ponytail: fuzzy list of how speech-to-text tends to mishear "Ultron".
-        const WAKE = /\b(ultron|ultrons|ultran|altron|alltron|all tron|ul tron|ultra on)\b/i;
-        // Only the first question needs the wake word; follow-ups within
-        // FOLLOW_UP_MS of Ultron finishing a reply are heard directly.
-        const awake = Date.now() < awakeRef.current;
-        if (!awake && !WAKE.test(said)) return ignore('no “Ultron” wake word — turn it off in Settings to talk freely');
-        if (!awake) orbBeat('wakeAt');
-        said = said.replace(new RegExp(`^.*?${WAKE.source}[,.!?]?\\s*`, 'i'), '') || 'Yes?';
+      const heard = classifyHeard(said, {
+        wakeWord: settingsRef.current.wakeWord,
+        awake: Date.now() < awakeRef.current,
+      });
+      if (heard.kind === 'ignore') {
+        if (said) setLog((l) => [...l, { role: 'system', text: `Ignored “${said}” (${heard.why}).` }]);
+        // Background speech (e.g. a video) leaves a reply in progress alone.
+        if (!busy) resume();
+        return;
       }
-      await respond(said, true);
+      // Speaking over Ultron interrupts it; "stop" / "wait" just silences it, with no reply.
+      if (busy) interrupt();
+      if (heard.kind === 'stop') return resume();
+      if (heard.woke) orbBeat('wakeAt');
+      await respond(heard.said, true);
     },
     [interrupt, orbBeat, respond, resume],
   );
@@ -2106,10 +2135,10 @@ export function UltronPage() {
           <dl>
             <dt>Mode</dt>
             <dd title={brain ? brain.provider ?? undefined : undefined}>
-              {!brain ? 'checking…' : brain.mode === 'local' ? 'Local only' : brain.mode === 'cloud' ? `Cloud · ${brain.provider ?? 'provider'}` : brain.mode === 'hybrid' ? `Hybrid · local ${brain.local_model ?? 'fallback'}` : 'No brain reachable'}
+              {endpointProblem ? 'Custom failing · using Ollama' : settings.model === 'custom' ? 'Custom endpoint' : !brain ? 'checking…' : brain.mode === 'local' ? 'Local only' : brain.mode === 'cloud' ? `Cloud · ${brain.provider ?? 'provider'}` : brain.mode === 'hybrid' ? `Hybrid · local ${brain.local_model ?? 'fallback'}` : 'No brain reachable'}
             </dd>
             <dt>Model</dt>
-            <dd title={stats?.model}>{stats?.model ? stats.model.split('/').pop() : settings.model === 'ultron-free' ? 'Cloud · auto-fallback' : 'Local only'}</dd>
+            <dd title={stats?.model}>{stats?.model ? stats.model.split('/').pop() : settings.model === 'custom' ? endpoint?.model : settings.model === 'ultron-free' ? 'Cloud · auto-fallback' : 'Local only'}</dd>
             {stats?.gpu && <><dt>Graphics</dt><dd>{stats.gpu.name}</dd></>}
             <dt>Speed</dt>
             <dd>{!stats ? 'connecting…' : stats.reply_ms ? `${(stats.reply_ms / 1000).toFixed(1)} s to first word` : 'no reply yet'}</dd>
@@ -2224,6 +2253,8 @@ export function UltronPage() {
           </div>
         )}
       </main>
+
+      <div role="status">{endpointProblem && <p className="jv-alert">{endpointProblem}</p>}</div>
 
       <form className="jv-bar" onSubmit={sendTyped}>
         <Tip text={listening ? 'Stop listening' : 'Start listening (Space)'}>
@@ -2391,7 +2422,7 @@ export function UltronPage() {
           onPage={goSettings}
           settings={settings}
           update={update}
-          onReset={() => (update(DEFAULTS), setLook(DEFAULTS.look))}
+          onReset={() => (resetSettings(), setLook(DEFAULTS.look))}
           onLook={(l, orb) => (update({ look: l, orb }), setLook(l))}
           accents={ACCENTS}
           pcVoices={KOKORO_VOICES}
@@ -2468,13 +2499,25 @@ export function UltronPage() {
 
             <label>
               <span>Brain</span>
-              <Tip text="Cloud first asks the free cloud router first and falls back to the local Ollama model. Local only never sends your prompt off this PC (slower).">
-                <select value={settings.model} onChange={(e) => update({ model: e.target.value as Settings['model'] })}>
+              <Tip text="Cloud first asks the free cloud router first and falls back to the local Ollama model. Local only never sends your prompt off this PC (slower). Custom endpoint uses any OpenAI-compatible server you enter.">
+                <select value={endpointOpen ? 'custom' : settings.model} onChange={(e) => void chooseBrain(e.target.value as Settings['model'])}>
                   <option value="ultron-free">Cloud first (fast, free, auto-fallback)</option>
                   <option value="qwen3.5:2b">Local only (private, slower)</option>
+                  <option value="custom">Custom endpoint (OpenAI-compatible)</option>
                 </select>
               </Tip>
             </label>
+            {endpointError && <p className="jv-hint jv-bad" role="alert">{endpointError}</p>}
+            {(endpointOpen || settings.model === 'custom') && (
+              <BrainEndpointSettings
+                key={endpoint ? 'loaded' : 'loading'}
+                config={endpoint}
+                onSaved={(c, use) => {
+                  if (use) setEndpointOpen(false);
+                  applyEndpoint(c, use);
+                }}
+              />
+            )}
 
             <label>
               <span>Speech recognition</span>
@@ -2702,7 +2745,7 @@ export function UltronPage() {
             <button className="jv-reset" onClick={() => (setShowSettings(false), setTour(0))}>
               Replay the setup tour
             </button>
-            <button className="jv-reset" onClick={() => update(DEFAULTS)}>
+            <button className="jv-reset" onClick={resetSettings}>
               Reset to defaults
             </button>
             <button className="jv-reset" onClick={() => (setShowSettings(false), setSupport(true))}>
@@ -2899,6 +2942,8 @@ const CSS = `
 .jv-ultron b{color:var(--acc)}
 .jv-system{color:#ffb4a8;font-size:13px}
 .jv-hint{margin:0;color:var(--muted);font-size:14px}
+.jv-bad{color:#ff9d8a}
+.jv-alert{position:relative;z-index:1;width:min(760px,calc(100% - 32px));margin:0 auto 10px;padding:10px 14px;border:1px solid #ffb35c;border-radius:12px;background:#2a1604;color:#ffd9a8;font-size:14px}
 .jv-dots{animation:jv-blink 1s steps(2) infinite}
 .jv-sys{flex:none}
 .jv-sys dd{font-size:12px}
@@ -3062,13 +3107,17 @@ const CSS = `
 .jv-drawer label,.jv-drawer fieldset{display:flex;flex-direction:column;gap:8px;margin:0;padding:0;border:0;font-size:14px;color:var(--muted)}
 .jv-drawer legend{margin-bottom:8px}
 .jv-drawer output{float:right;color:var(--text)}
-.jv-drawer select,.jv-drawer label>input:not([type]){height:44px;padding:0 10px;border:1px solid var(--line);border-radius:10px;background:#0a1a22;color:var(--text);font-size:15px}
+.jv-drawer select,.jv-drawer label>input:not([type]),.jv-endpoint label>input{height:44px;padding:0 10px;border:1px solid var(--line);border-radius:10px;background:#0a1a22;color:var(--text);font-size:15px}
 .jv-drawer input[type=range]{accent-color:var(--acc);height:28px}
 .jv-check{flex-direction:row!important;align-items:center;gap:12px!important;min-height:44px;color:var(--text)!important}
 .jv-check input{width:20px;height:20px;accent-color:var(--acc)}
 .jv-swatches{display:flex;gap:12px}
 .jv-swatches button{width:44px;height:44px;border-radius:50%;border:2px solid transparent;background:var(--sw);cursor:pointer;box-shadow:0 0 12px color-mix(in srgb,var(--sw) 50%,transparent)}
 .jv-swatches button.on{border-color:#fff}
+.jv-drawer .jv-endpoint{gap:14px;min-width:0;padding:14px;border:1px solid var(--line);border-radius:12px}
+.jv-endpoint select{width:100%}
+.jv-endpoint button:disabled{opacity:.5;cursor:default}
+.jv-drawer .jv-primary{border-color:var(--acc);color:var(--text)}
 .jv-reset{height:44px;border:1px solid var(--line);border-radius:10px;background:transparent;color:var(--muted);cursor:pointer}
 .jv-reset:hover{color:var(--text);border-color:var(--acc)}
 .jv-tour-scrim{justify-content:center;align-items:center;z-index:20;background:rgba(0,0,0,.6)}
