@@ -40,6 +40,7 @@ from ultron.first_run import (
     ollama_host,
     ollama_models,
 )
+from ultron.server import brain_endpoint
 from ultron.server.cloud_router import _int_env
 from ultron.server.ultron_safety import log_action, recent_actions, redact
 
@@ -51,7 +52,19 @@ OMNIROUTE = normalize_openai_base_url(
 CLOUD_MODEL = (
     os.environ.get("ULTRON_CLOUD_MODEL")
     or os.environ.get("OMNIROUTE_MODEL")
-    or "ultron-free"
+    # The first OMNIROUTE_MODELS entry, as OmniRouteEngine.list_models reads it.
+    or next(
+        (
+            m.strip()
+            for m in os.environ.get("OMNIROUTE_MODELS", "").split(",")
+            if m.strip()
+        ),
+        "ultron-free",
+    )
+)
+# Said when a model answered with nothing at all, so the user is never left in silence.
+NO_ANSWER = (
+    "Sorry, I didn't get an answer just then. Give me a few seconds and ask again."
 )
 # The brain that picks tools; another model here falls back to the combo when it fails.
 # ponytail: measured 2026-12-15 on replayed real requests: Nemotron Super only *said* it
@@ -96,7 +109,96 @@ def _accepts_reasoning_effort(url: str, headers: dict[str, str]) -> bool:
     return not headers or "integrate.api.nvidia.com" in url
 
 
+def _own(url: str) -> bool:
+    """Whether this chat URL is the endpoint the user saved in Settings."""
+    cfg = brain_endpoint.load()
+    return cfg["enabled"] and url == f"{cfg['base_url']}/chat/completions"
+
+
+# Parameters the user's endpoint refused, per (url, model), so each is only
+# discovered once. Not every "OpenAI-compatible" server takes every parameter.
+_REFUSED: dict[tuple[str, str], set[str]] = {}
+
+
+def _fit(url: str, body: dict[str, Any]) -> None:
+    """Shape a request for the user's own endpoint, minus what it refused before."""
+    body.setdefault("reasoning_effort", "none")
+    body["max_tokens"] = 2048  # room for models that think first regardless
+    for name in _REFUSED.get((url, body["model"]), ()):
+        _drop(body, name)
+
+
+def _drop(body: dict[str, Any], name: str) -> None:
+    value = body.pop(name, None)
+    if name == "max_tokens" and value is not None:
+        body["max_completion_tokens"] = value
+
+
+def _adapt(url: str, body: dict[str, Any], exc: Exception) -> bool:
+    """Drop the parameter the user's endpoint just refused; True if the request is
+    worth sending again."""
+    if (
+        not isinstance(exc, httpx.HTTPStatusError)
+        or exc.response.status_code not in (400, 422)
+        or not _own(url)
+    ):
+        return False
+    try:
+        text = exc.response.text.lower()
+    except httpx.ResponseNotRead:
+        return False
+    if "reasoning" in text and "reasoning_effort" in body:
+        name = "reasoning_effort"
+    elif "max_tokens" in text and "max_tokens" in body:
+        name = "max_tokens"
+    elif "temperature" in text and "temperature" in body:
+        name = "temperature"
+    elif "tool" in text and "support" in text and "tools" in body:
+        name = "tools"
+    else:
+        return False
+    _drop(body, name)
+    _REFUSED.setdefault((url, body["model"]), set()).add(name)
+    logger.warning("Your endpoint refused %s; retrying without it", name)
+    return True
+
+
+_MAX_RETRY_WAIT = 8.0  # seconds; a longer rate-limit wait goes local instead
+_RETRY_HINT = re.compile(r"try again in (?:(\d+)m)?([\d.]+)(ms|s)\b", re.I)
+
+
+def _retry_after(exc: Exception) -> float | None:
+    """Seconds a 429 asks us to wait, if short enough to be worth it: the Retry-After
+    header, else the provider's "try again in 1m2.5s" text."""
+    if not isinstance(exc, httpx.HTTPStatusError) or exc.response.status_code != 429:
+        return None
+    try:
+        wait = float(exc.response.headers.get("retry-after", ""))
+    except ValueError:
+        try:
+            m = _RETRY_HINT.search(exc.response.text)
+        except httpx.ResponseNotRead:
+            return None
+        if not m:
+            return None
+        minutes, amount, unit = m.groups()
+        wait = int(minutes or 0) * 60 + float(amount) / (
+            1000 if unit.lower() == "ms" else 1
+        )
+    return wait if 0 <= wait <= _MAX_RETRY_WAIT else None
+
+
 def _endpoint(model: str) -> tuple[str, dict[str, str], str]:
+    """(chat URL, headers, model): the endpoint saved in Settings if it is on, else
+    OmniRoute or the provider ULTRON_PROVIDER names."""
+    cfg = brain_endpoint.load()
+    if cfg["enabled"]:
+        headers = brain_endpoint.auth_headers(cfg["api_key"])
+        return f"{cfg['base_url']}/chat/completions", headers, cfg["model"]
+    return _env_endpoint(model)
+
+
+def _env_endpoint(model: str) -> tuple[str, dict[str, str], str]:
     """(chat URL, headers, model): OmniRoute, or the provider ULTRON_PROVIDER names."""
     name = os.environ.get("ULTRON_PROVIDER", "").strip().lower()
     if name not in PROVIDERS:
@@ -806,6 +908,7 @@ def _skip_dead_omniroute(url: str, headers: dict[str, str]) -> bool:
         not headers
         and url == f"{OMNIROUTE}/v1/chat/completions"
         and time.monotonic() < _OMNIROUTE_DOWN_UNTIL
+        and not _own(url)
     )
 
 
@@ -938,8 +1041,29 @@ def _local_stream(messages: list[dict[str, Any]]):
     return {"role": "assistant", "content": content}
 
 
-def _chat(messages: list[dict[str, Any]], tools: bool) -> dict[str, Any]:
-    """One non-streamed completion: cloud combo first, local model as backup."""
+def _own_failed(exc: Exception) -> dict[str, Any]:
+    """Record that the user's endpoint failed; the notice that says Ollama takes over."""
+    _say_route("local", f"your endpoint failed ({exc}); {LOCAL_MODEL} without tools")
+    return {"type": "notice", "text": brain_endpoint.failed(exc, LOCAL_MODEL)}
+
+
+def _spoken(conv: str, item: str | dict[str, Any]) -> str:
+    """What a text-only client (desktop voice, Telegram) gets for a stream item."""
+    if isinstance(item, str):
+        return item
+    if item["type"] == "notice" and brain_endpoint.tell_once(conv):
+        return item["text"] + " "
+    return ""
+
+
+def _chat(
+    messages: list[dict[str, Any]],
+    tools: bool,
+    notices: list[dict[str, Any]] | None = None,
+    retried: bool = False,
+) -> dict[str, Any]:
+    """One non-streamed completion: cloud combo first, local model as backup.
+    When the user's own endpoint fails, what to tell them is added to `notices`."""
     global _OMNIROUTE_DOWN_UNTIL
     url, headers, model = _endpoint(CLOUD_MODEL)
     if _skip_dead_omniroute(url, headers):
@@ -954,6 +1078,9 @@ def _chat(messages: list[dict[str, Any]], tools: bool) -> dict[str, Any]:
         body["reasoning_effort"] = "none"
     if tools:
         body["tools"] = _tools()
+    own = _own(url)
+    if own:
+        _fit(url, body)
     try:
         t = time.time()
         r = httpx.post(
@@ -965,8 +1092,25 @@ def _chat(messages: list[dict[str, Any]], tools: bool) -> dict[str, Any]:
         data = r.json()
         _BRAIN.update(model=data.get("model", ""), ms=int((time.time() - t) * 1000))
         _say_route("cloud")
-        return data["choices"][0]["message"]
+        msg = data["choices"][0]["message"]
+        if own:
+            if not (msg.get("content") or msg.get("tool_calls")):
+                raise brain_endpoint.EmptyReply
+            brain_endpoint.recovered()
+        return msg
     except Exception as exc:
+        if _adapt(url, body, exc):
+            return _chat(messages, tools, notices, retried)
+        wait = None if retried else _retry_after(exc)
+        if wait is not None:
+            logger.warning("Cloud brain rate-limited; retrying in %.1f s", wait)
+            time.sleep(wait)
+            return _chat(messages, tools, notices, retried=True)
+        if own:
+            notice = _own_failed(exc)
+            if notices is not None:
+                notices.append(notice)
+            return _local(messages)
         if (
             not headers
             and url == f"{OMNIROUTE}/v1/chat/completions"
@@ -1033,6 +1177,10 @@ def _why_no_brain(
 ) -> str:
     """What the user can do about a cloud failure, with nothing from the key in it.
     local: how the offline model failed after it, told when OmniRoute isn't there."""
+    if brain_endpoint.load()["enabled"]:
+        return f"Your configured endpoint is failing: {brain_endpoint.reason(exc)}." + (
+            f" {local}" if isinstance(local, _NoBrain) else ""
+        )
     who = _provider_label()
     status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else 0
     if headers.get("Authorization", "").strip() == "Bearer":
@@ -1077,11 +1225,15 @@ def _chat_stream(  # -> Generator[str, None, dict]
     effort: str | None = None,
     waits: tuple[int, ...] = (1, 2),
     local_down: bool = False,
+    retried: bool = False,
 ):
     """Streamed completion with tools: yields text deltas, returns the full
     message (content + tool_calls). The combo, then the local model, if it fails first.
     A busy provider is asked again, after each of `waits` seconds, only when neither
-    answers: silence is worse than a backup model."""
+    answers: silence is worse than a backup model. A short rate limit is waited out
+    once (`retried`) before going local.
+
+    When the user's own endpoint fails, a notice dict is yielded before Ollama's text."""
     global _OMNIROUTE_DOWN_UNTIL
     url, headers, model_id = _endpoint(model)
     if _skip_dead_omniroute(url, headers):
@@ -1104,6 +1256,9 @@ def _chat_stream(  # -> Generator[str, None, dict]
         # OpenAI's GPT-6 and Claude's new models refuse a temperature
         if "api.openai.com" in url or "api.anthropic.com" in url:
             body.pop("temperature")
+    own = _own(url)
+    if own:
+        _fit(url, body)
     content, calls, t = "", {}, time.time()
     try:
         with httpx.stream(
@@ -1111,12 +1266,15 @@ def _chat_stream(  # -> Generator[str, None, dict]
             url,
             json=body,
             headers=headers,
-            # a stalled or down model server hands over sooner
-            timeout=httpx.Timeout(60, connect=2.0, read=20),
+            # a stalled or down model server hands over sooner; the user's own may
+            # still have to load its model
+            timeout=httpx.Timeout(60, connect=2.0, read=60 if own else 20),
         ) as r:
             try:
                 r.raise_for_status()
             except httpx.HTTPStatusError as bad:
+                if bad.response.status_code in (422, 429):
+                    r.read()  # says which parameter, or how long to wait
                 if bad.response.status_code == 400:  # what was wrong with the request
                     logger.warning("%s: %s", model_id, redact(r.read().decode()[:400]))
                 raise
@@ -1160,9 +1318,35 @@ def _chat_stream(  # -> Generator[str, None, dict]
                         slot["function"]["name"] or fn.get("name") or ""
                     )
                     slot["function"]["arguments"] += fn.get("arguments") or ""
+        if own:
+            if not (content or calls):
+                raise brain_endpoint.EmptyReply
+            brain_endpoint.recovered()
     except Exception as exc:
         if content or calls:
             raise
+        wait = None if retried else _retry_after(exc)
+        if wait is not None:
+            logger.warning("%s is rate-limited; retrying in %.1f s", model_id, wait)
+            time.sleep(wait)
+        if wait is not None or _adapt(url, body, exc):
+            return (
+                yield from _chat_stream(
+                    messages,
+                    own_browser,
+                    model,
+                    effort,
+                    waits,
+                    local_down,
+                    retried or wait is not None,
+                )
+            )
+        if own:
+            yield _own_failed(exc)
+            try:
+                return (yield from _local_stream(messages))
+            except _NoBrain as failed:
+                raise _NoBrain(_why_no_brain(exc, headers, failed)) from exc
         if model != CLOUD_MODEL:
             _say_route("cloud", f"{model} failed ({exc}); asking {CLOUD_MODEL}")
             return (
@@ -1338,6 +1522,8 @@ def _run_tool_raw(conv: str, name: str, args: dict[str, Any], said: str = "") ->
 
 _TEXT_CALL = re.compile(r"<function=([\w.-]+)>(.*?)</function>", re.S)
 _TEXT_PARAM = re.compile(r"<parameter=([\w.-]+)>(.*?)</parameter>", re.S)
+# Qwen (the local model) writes {"name": ..., "arguments": {...}} inside the tags.
+_TEXT_JSON_CALL = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
 
 
 def _text_tool_calls(content: str) -> list[dict[str, Any]]:
@@ -1351,18 +1537,28 @@ def _text_tool_calls(content: str) -> list[dict[str, Any]]:
             v.lower(), int(v) if v.isdigit() else v
         )
 
+    found = [
+        (name, json.dumps({k: coerce(v) for k, v in _TEXT_PARAM.findall(body)}))
+        for name, body in _TEXT_CALL.findall(content)
+    ]
+    for raw in _TEXT_JSON_CALL.findall(content):
+        try:
+            call = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not call.get("name"):  # the regex only matches {...}, so call is a dict
+            continue
+        args = call.get("arguments", call.get("parameters")) or {}
+        found.append(
+            (call["name"], args if isinstance(args, str) else json.dumps(args))
+        )
     return [
         {
             "id": f"text-call-{i}",
             "type": "function",
-            "function": {
-                "name": name,
-                "arguments": json.dumps(
-                    {k: coerce(v) for k, v in _TEXT_PARAM.findall(body)}
-                ),
-            },
+            "function": {"name": name, "arguments": args},
         }
-        for i, (name, body) in enumerate(_TEXT_CALL.findall(content))
+        for i, (name, args) in enumerate(found)
     ]
 
 
@@ -2086,6 +2282,9 @@ def _without_thinking(gen):  # Generator[str, None, dict] -> same
         except StopIteration as stop:
             result = stop.value
             break
+        if isinstance(item, dict):  # a status notice, not text
+            yield item
+            continue
         buf += item
         while True:
             tag = "</think>" if inside else "<think>"
@@ -2135,8 +2334,8 @@ def hud_listening() -> bool:
 def reply_stream(conv: str, messages: list[dict[str, Any]]):
     """Answer the conversation, yielding text as it is generated."""
     for item in reply_events(conv, messages):
-        if isinstance(item, str):
-            yield item
+        if text := _spoken(conv, item):
+            yield text
 
 
 def reply_events(conv: str, messages: list[dict[str, Any]]):
@@ -2145,7 +2344,9 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
     Text comes as str. Status comes as dicts:
     {"type": "effort", "level": "easy" | "normal" | "hard", "round": n} as the
     work grows (no tools = easy, 1-2 tool rounds = normal, 3+ = hard), and
-    {"type": "tool", "name": ..., "phase": "start" | "end"} around each tool.
+    {"type": "tool", "name": ..., "phase": "start" | "end"} around each tool, and
+    {"type": "notice", "text": ...} when the user's own endpoint failed and the
+    rest of this reply comes from local Ollama.
     """
     messages = [
         {**m, "content": _fix_heard(m["content"])}
@@ -2272,6 +2473,7 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
         }
     )
     nudged = shown = checked = False
+    own_down = False  # don't wait on the user's dead endpoint again every round
     rounds = 0
     # Repeat guard + checked "done" (from Open Skydive): PC actions whose result said
     # nothing changed. Doing one again is refused; a reply right after one is held
@@ -2287,7 +2489,9 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
         12
     ):  # bounded tool rounds (the model often does one click per round)
         gen = _without_thinking(  # before the "<" hold-back below, or it eats the reply
-            _chat_stream(
+            _local_stream(convo)
+            if own_down
+            else _chat_stream(
                 convo, own_browser, effort="low" if page_task and rounds == 0 else None
             )
         )
@@ -2298,6 +2502,10 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
             except StopIteration as stop:
                 msg = stop.value or {}
                 break
+            if isinstance(delta, dict):
+                own_down = True
+                yield delta
+                continue
             if muted:
                 continue
             if live:
@@ -2368,6 +2576,8 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
                     },
                 ]
                 continue
+            if not shown:  # asked twice, nothing both times: never answer with silence
+                yield NO_ANSWER
             return
         convo.append(
             {
@@ -2442,7 +2652,12 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
         if conv in _FINAL:
             yield (" " if shown else "") + _FINAL.pop(conv)
             return
-    msg = _chat(convo, tools=False)
+    if own_down:
+        msg = _local(convo)
+    else:
+        notices: list[dict[str, Any]] = []
+        msg = _chat(convo, tools=False, notices=notices)
+        yield from notices
     # Out of rounds: never show raw "<tool_call>" text to the user.
     text = re.sub(
         r"<tool_call>.*?(</tool_call>|$)", "", msg.get("content") or "", flags=re.S
@@ -2596,14 +2811,14 @@ def ultron_reply_stream(req: _ReplyRequest, request: Request) -> StreamingRespon
                 logger.info("Vision mode saw: %s", seen[:160])
                 messages = vision_mode.with_view(messages, seen)
             for item in reply_events(req.conversation_id, messages):
-                if isinstance(item, str):
-                    said += item
+                if req.events and not isinstance(item, str):
+                    yield event_frame(item)
+                elif text := _spoken(req.conversation_id, item):
+                    said += text
                     if re.search(r"[.!?।]\s*$", said):
                         assistant_tools.remember_said(said)
                         said = ""
-                    yield item
-                elif req.events:
-                    yield event_frame(item)
+                    yield text
         except Exception as exc:
             logger.warning("Ultron stream failed: %s", exc)
             detail = _explain_brain_error(exc)
@@ -2618,6 +2833,12 @@ def ultron_reply_stream(req: _ReplyRequest, request: Request) -> StreamingRespon
         media_type="text/plain; charset=utf-8",
         headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"},
     )
+
+
+def _active_provider() -> str:
+    if brain_endpoint.load()["enabled"]:
+        return "your endpoint"
+    return os.environ.get("ULTRON_PROVIDER", "").strip().lower() or "omniroute"
 
 
 def _wiring() -> tuple[str, str]:
@@ -2656,7 +2877,7 @@ def _explain_brain_error(exc: Exception) -> dict[str, Any]:
     not part of the detail at all: it can carry a login, and the report's diagnostics
     section asks for the wiring explicitly."""
     _, model = _wiring()
-    provider = os.environ.get("ULTRON_PROVIDER", "").strip().lower() or "omniroute"
+    provider = _active_provider()
     status = _error_status(exc)
     cause = "error"
     message = (
@@ -2735,8 +2956,7 @@ def ultron_diagnostics(request: Request) -> dict[str, Any]:
     except Exception:
         auth = ""
     return {
-        "provider": os.environ.get("ULTRON_PROVIDER", "").strip().lower()
-        or "omniroute",
+        "provider": _active_provider(),
         "cloud_url": url,
         "cloud_model": model,
         "cloud_auth_set": bool(auth) and auth != "Bearer",
@@ -2755,6 +2975,68 @@ def _ultron_version() -> str:
         return str(__version__)
     except Exception:
         return "unknown"
+
+
+class _EndpointModelsRequest(BaseModel):
+    base_url: str = Field(max_length=2000)
+    api_key: str | None = Field(default=None, max_length=4000)
+
+
+class _EndpointRequest(BaseModel):
+    enabled: bool | None = None
+    base_url: str | None = Field(default=None, max_length=2000)
+    model: str | None = Field(default=None, max_length=300)
+    # Omitted keeps the saved key (if the URL is unchanged); "" removes it.
+    api_key: str | None = Field(default=None, max_length=4000)
+
+
+def _may_set_endpoint(request: Request) -> None:
+    """It decides where prompts and mail go, so: only this PC, and only the owner
+    when the owner lock is on."""
+    _check(request, json_body=True)
+    _local_only(request)
+    from ultron import owner_lock
+
+    if owner_lock.locked() and not owner_lock.owner_ok.get():
+        raise HTTPException(status_code=403, detail="Owner lock is on")
+
+
+@ultron_router.get("/v1/ultron/endpoint")
+def ultron_endpoint(request: Request) -> dict[str, Any]:
+    """The user's own endpoint (never its key) and whether it is failing."""
+    _check(request)
+    return brain_endpoint.public()
+
+
+@ultron_router.put("/v1/ultron/endpoint")
+def ultron_endpoint_set(req: _EndpointRequest, request: Request) -> dict[str, Any]:
+    _may_set_endpoint(request)
+    try:
+        brain_endpoint.save(**req.model_dump())
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except OSError as exc:
+        logger.warning("Saving the brain endpoint failed: %s", exc)
+        raise HTTPException(
+            status_code=500, detail="Couldn't save the endpoint on this PC."
+        ) from exc
+    _REFUSED.clear()
+    return brain_endpoint.public()
+
+
+@ultron_router.post("/v1/ultron/endpoint/models")
+def ultron_endpoint_models(
+    req: _EndpointModelsRequest, request: Request
+) -> dict[str, Any]:
+    """Ask an endpoint which models it has, before anything is saved."""
+    _may_set_endpoint(request)
+    try:
+        base, models = brain_endpoint.list_models(req.base_url, req.api_key)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    return {"base_url": base, "models": models}
 
 
 class _SpeakRequest(BaseModel):
@@ -2999,7 +3281,9 @@ def brain_mode(state: dict[str, Any] | None = None) -> dict[str, Any]:
 
 
 def _provider_name() -> str:
-    """The provider ULTRON_PROVIDER names, spelled the way the user sees it."""
+    """The provider that answers, spelled the way the user sees it."""
+    if brain_endpoint.load()["enabled"]:
+        return "Custom endpoint"
     name = os.environ.get("ULTRON_PROVIDER", "").strip().lower()
     return name.capitalize() if name in PROVIDERS else "custom provider"
 
@@ -3011,8 +3295,10 @@ def _uses_direct_cloud_router_for_brain() -> bool:
     OmniRoute, so a key only the vision models read — an NVIDIA one, say, added for
     vision — makes no cloud brain exist, and reporting it as one would hide that the
     answers come from the PC. The provider's own key is what the route needs, because
-    that is the key _endpoint sends.
+    that is the key _endpoint sends. The endpoint saved in Settings never uses OmniRoute.
     """
+    if brain_endpoint.load()["enabled"]:
+        return True
     name = os.environ.get("ULTRON_PROVIDER", "").strip().lower()
     if name not in PROVIDERS:
         return False
@@ -3326,7 +3612,8 @@ def ultron_phone_keys(
     other: dict[str, str] | None = None
     provider = os.environ.get("ULTRON_PROVIDER", "").strip().lower()
     if provider in PROVIDERS and provider not in (free | paid_names):
-        url, headers, model = _endpoint(BRAIN_MODEL)
+        # not _endpoint(): the endpoint saved in Settings and its key stay on this PC
+        url, headers, model = _env_endpoint(BRAIN_MODEL)
         key = headers["Authorization"].removeprefix("Bearer ")
         if url.startswith("https://") and key:  # a server on this PC is no use away
             other = {
